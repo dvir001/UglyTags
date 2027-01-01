@@ -1,3 +1,4 @@
+import asyncio
 import io
 import logging
 import re
@@ -26,6 +27,7 @@ from uglytags.transfer import (
     MAX_NAME,
     TransferError,
     clean_name,
+    export_guild_zips,
     export_payload,
     import_tags,
 )
@@ -40,6 +42,7 @@ LIST_PAGE_SIZE = 25
 DETAIL_PAGE_SIZE = 10
 MAX_UNDO = 5
 MAX_LISTED_ALIASES = 20
+MAX_LISTED_OVERSIZED = 10
 EDIT_EVENT_SECONDS = 60
 UNDO_NOTICE_SECONDS = 1
 UNDO_PATTERN = re.compile(r"^\.undo(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
@@ -2559,3 +2562,536 @@ def register_commands(bot):
         )
 
     bot.tree.add_command(group)
+    register_admin_commands(bot)
+
+
+def is_bot_owner(bot, interaction: discord.Interaction) -> bool:
+    return interaction.guild is None and interaction.user.id in bot.owner_ids
+
+
+def parse_snowflake(value: str) -> int | None:
+    text = value.strip()
+    if not (text.isascii() and text.isdigit() and 15 <= len(text) <= 21):
+        return None
+    number = int(text)
+    return number if number < 2**63 else None
+
+
+def server_label(bot, guild_id: int, stored_name: str | None = None) -> str:
+    guild = bot.get_guild(guild_id)
+    if guild is not None:
+        return f"**{discord.utils.escape_markdown(guild.name)}** ({code(str(guild_id))})"
+    name = discord.utils.escape_markdown(stored_name) if stored_name else t("admin.unknown_server")
+    return f"**{name}** ({code(str(guild_id))}) {t('admin.left_badge')}"
+
+
+def format_oversized_files(oversized: list[tuple[str, str, int]]) -> str:
+    items = ", ".join(
+        t(
+            "admin.export_oversized_item",
+            tag=code(tag_name),
+            file=code(filename),
+            size=format_size(size),
+        )
+        for tag_name, filename, size in oversized[:MAX_LISTED_OVERSIZED]
+    )
+    if len(oversized) > MAX_LISTED_OVERSIZED:
+        return t(
+            "admin.export_oversized_more",
+            items=items,
+            count=f"{len(oversized) - MAX_LISTED_OVERSIZED:,}",
+        )
+    return items
+
+
+class TransferConfirm(OwnedView):
+    def __init__(
+        self,
+        bot,
+        owner_id: int,
+        source_id: int,
+        target_id: int,
+        source_text: str,
+        target_text: str,
+        overwrite: bool,
+        destructive: bool,
+        embed: discord.Embed,
+    ):
+        super().__init__(owner_id, CONFIRM_TIMEOUT)
+        self.bot = bot
+        self.source_id = source_id
+        self.target_id = target_id
+        self.source_text = source_text
+        self.target_text = target_text
+        self.overwrite = overwrite
+        self.embed = embed
+        if destructive:
+            self.confirm.style = discord.ButtonStyle.danger
+
+    @discord.ui.button(label=t("admin.transfer_action"), style=discord.ButtonStyle.primary)
+    async def confirm(self, interaction: discord.Interaction, button):
+        if self.is_finished():
+            return
+        if not is_bot_owner(self.bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
+        self.stop()
+        await interaction.response.defer()
+        if self.bot.get_guild(self.target_id) is None:
+            await interaction.edit_original_response(
+                content=t("admin.target_not_found", id=code(str(self.target_id))),
+                embed=None,
+                view=None,
+            )
+            return
+        result = await self.bot.db.transfer_guild(
+            self.source_id, self.target_id, overwrite=self.overwrite
+        )
+        log.info(
+            "Owner %s transferred server %s -> %s (overwrite=%s): %s",
+            interaction.user.id,
+            self.source_id,
+            self.target_id,
+            self.overwrite,
+            result,
+        )
+        lines = [
+            t(
+                "admin.transfer_done",
+                moved=f"{result['moved']:,}",
+                source=self.source_text,
+                target=self.target_text,
+            )
+        ]
+        if result["overwritten"]:
+            lines.append(
+                t("admin.transfer_done_overwritten", overwritten=f"{result['overwritten']:,}")
+            )
+        if result["skipped"]:
+            lines.append(t("admin.transfer_done_skipped", skipped=f"{result['skipped']:,}"))
+        self.embed.title = t("admin.transfer_done_title")
+        self.embed.description = "\n".join(lines)[:4096]
+        self.embed.colour = discord.Colour.green()
+        await interaction.edit_original_response(embed=self.embed, view=None)
+
+    @discord.ui.button(label=t("action.cancel"), style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button):
+        if self.is_finished():
+            return
+        if not is_bot_owner(self.bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
+        self.stop()
+        self.embed.description = t("admin.transfer_cancelled")
+        self.embed.colour = discord.Colour.red()
+        await interaction.response.edit_message(embed=self.embed, view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            self.embed.colour = discord.Colour.red()
+            self.embed.set_footer(text=t("admin.transfer_expired"))
+            try:
+                await self.message.edit(embed=self.embed, view=None)
+            except discord.HTTPException:
+                pass
+
+
+class LeaveConfirm(OwnedView):
+    def __init__(
+        self,
+        bot,
+        owner_id: int,
+        guild_id: int,
+        server_text: str,
+        tag_count: int,
+        delete_data: bool,
+        embed: discord.Embed,
+    ):
+        super().__init__(owner_id, CONFIRM_TIMEOUT)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.server_text = server_text
+        self.tag_count = tag_count
+        self.delete_data = delete_data
+        self.embed = embed
+
+    @discord.ui.button(label=t("admin.leave_action"), style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button):
+        if self.is_finished():
+            return
+        if not is_bot_owner(self.bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
+        self.stop()
+        await interaction.response.defer()
+        guild = self.bot.get_guild(self.guild_id)
+        if guild is None:
+            await interaction.edit_original_response(
+                content=t("admin.server_not_found", id=code(str(self.guild_id))),
+                embed=None,
+                view=None,
+            )
+            return
+        if not self.delete_data:
+            await self.bot.db.on_guild_left(guild.id, guild.name)
+        await guild.leave()
+        if self.delete_data:
+            deleted = await self.bot.db.delete_guild_data(guild.id)
+            log.info(
+                "Owner %s removed bot from server %s (%s) and deleted %s tags",
+                interaction.user.id,
+                guild.name,
+                guild.id,
+                deleted,
+            )
+            key = "admin.leave_done_deleted" if deleted else "admin.leave_done_no_data"
+            description = t(key, server=self.server_text, tags=f"{deleted:,}")
+        else:
+            log.info(
+                "Owner %s removed bot from server %s (%s)",
+                interaction.user.id,
+                guild.name,
+                guild.id,
+            )
+            key = "admin.leave_done" if self.tag_count else "admin.leave_done_no_data"
+            description = t(key, server=self.server_text, tags=f"{self.tag_count:,}")
+        self.embed.title = t("admin.leave_done_title")
+        self.embed.description = description
+        self.embed.colour = discord.Colour.green()
+        await interaction.edit_original_response(embed=self.embed, view=None)
+
+    @discord.ui.button(label=t("action.cancel"), style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button):
+        if self.is_finished():
+            return
+        if not is_bot_owner(self.bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
+        self.stop()
+        self.embed.description = t("admin.leave_cancelled", server=self.server_text)
+        self.embed.colour = discord.Colour.red()
+        await interaction.response.edit_message(embed=self.embed, view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            self.embed.colour = discord.Colour.red()
+            self.embed.set_footer(text=t("admin.leave_expired"))
+            try:
+                await self.message.edit(embed=self.embed, view=None)
+            except discord.HTTPException:
+                pass
+
+
+def register_admin_commands(bot):
+    admin_group = app_commands.Group(
+        name="admin",
+        description=t("command.admin"),
+        allowed_contexts=app_commands.AppCommandContext(
+            guild=False, dm_channel=True, private_channel=False
+        ),
+        allowed_installs=app_commands.AppInstallationType(guild=True, user=False),
+    )
+
+    async def active_servers_autocomplete(interaction: discord.Interaction, current: str):
+        if not is_bot_owner(bot, interaction):
+            return []
+        query = current.strip().lower()
+        choices = []
+        for guild in sorted(bot.guilds, key=lambda item: (item.name.lower(), item.id)):
+            if query and query not in guild.name.lower() and query not in str(guild.id):
+                continue
+            label = f"{guild.name[:70]} ({guild.id})"[:100]
+            choices.append(app_commands.Choice(name=label, value=str(guild.id)))
+            if len(choices) >= 25:
+                break
+        return choices
+
+    async def data_servers_autocomplete(interaction: discord.Interaction, current: str):
+        if not is_bot_owner(bot, interaction):
+            return []
+        query = current.strip().lower()
+        summaries = await bot.db.guild_summaries()
+        choices = []
+        for row in summaries:
+            guild_id = row["guild_id"]
+            guild = bot.get_guild(guild_id)
+            if guild is not None:
+                name = guild.name
+            else:
+                name = f"{row['name'] or t('admin.unknown_server')} {t('admin.left_badge')}"
+            if query and query not in name.lower() and query not in str(guild_id):
+                continue
+            label = f"{name[:55]} ({guild_id}) - {row['tags']:,} tags"[:100]
+            choices.append(app_commands.Choice(name=label, value=str(guild_id)))
+            if len(choices) >= 25:
+                break
+        return choices
+
+    statuses = [
+        app_commands.Choice(name=t("admin.status_all"), value="all"),
+        app_commands.Choice(name=t("admin.status_active"), value="active"),
+        app_commands.Choice(name=t("admin.status_left"), value="left"),
+    ]
+    conflict_modes = [
+        app_commands.Choice(name=t("admin.conflict_skip"), value="skip"),
+        app_commands.Choice(name=t("admin.conflict_overwrite"), value="overwrite"),
+    ]
+
+    @admin_group.command(name="servers", description=t("command.admin_servers"))
+    @app_commands.describe(status=t("option.admin_status"))
+    @app_commands.choices(status=statuses)
+    async def admin_servers(interaction: discord.Interaction, status: str = "all"):
+        if not is_bot_owner(bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
+        await interaction.response.defer(thinking=True)
+        summaries = await bot.db.guild_summaries()
+        by_id = {row["guild_id"]: row for row in summaries}
+        active_ids = {guild.id for guild in bot.guilds}
+
+        active_lines = []
+        for guild in sorted(bot.guilds, key=lambda item: (item.name.lower(), item.id)):
+            row = by_id.get(guild.id)
+            members = f"{guild.member_count:,}" if guild.member_count is not None else "?"
+            active_lines.append(
+                t(
+                    "admin.server_active",
+                    name=discord.utils.escape_markdown(guild.name),
+                    id=code(str(guild.id)),
+                    members=members,
+                    tags=f"{row['tags']:,}" if row else "0",
+                    storage=format_size(row["storage"] if row else 0),
+                )
+            )
+
+        left_rows = sorted(
+            (row for row in summaries if row["guild_id"] not in active_ids),
+            key=lambda row: ((row["name"] or "").lower(), row["guild_id"]),
+        )
+        left_lines = [
+            t(
+                "admin.server_left",
+                name=(
+                    discord.utils.escape_markdown(row["name"])
+                    if row["name"]
+                    else t("admin.unknown_server")
+                ),
+                id=code(str(row["guild_id"])),
+                tags=f"{row['tags']:,}",
+                storage=format_size(row["storage"]),
+            )
+            for row in left_rows
+        ]
+
+        if status == "active":
+            lines = active_lines
+            title = t("admin.servers_title_active", count=f"{len(active_lines):,}")
+        elif status == "left":
+            lines = left_lines
+            title = t("admin.servers_title_left", count=f"{len(left_lines):,}")
+        else:
+            lines = active_lines + left_lines
+            title = t(
+                "admin.servers_title",
+                active=f"{len(active_lines):,}",
+                left=f"{len(left_lines):,}",
+            )
+        if not lines:
+            await interaction.followup.send(t("admin.no_servers"))
+            return
+        view = ListView(interaction.user.id, title, lines, page_size=DETAIL_PAGE_SIZE)
+        view.message = await interaction.followup.send(
+            embed=view.embed(),
+            view=view.controls() or discord.utils.MISSING,
+            wait=True,
+        )
+
+    @admin_group.command(name="transfer", description=t("command.admin_transfer"))
+    @app_commands.describe(
+        source_server=t("option.admin_source_server"),
+        target_server=t("option.admin_target_server"),
+        on_conflict=t("option.admin_conflict"),
+    )
+    @app_commands.autocomplete(
+        source_server=data_servers_autocomplete, target_server=active_servers_autocomplete
+    )
+    @app_commands.choices(on_conflict=conflict_modes)
+    async def admin_transfer(
+        interaction: discord.Interaction,
+        source_server: str,
+        target_server: str,
+        on_conflict: str = "skip",
+    ):
+        if not is_bot_owner(bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
+        source_id = parse_snowflake(source_server)
+        target_id = parse_snowflake(target_server)
+        if source_id is None or target_id is None:
+            await reply(interaction, t("admin.invalid_server_id"))
+            return
+        if source_id == target_id:
+            await reply(interaction, t("admin.transfer_same"))
+            return
+        await interaction.response.defer(thinking=True)
+        if bot.get_guild(target_id) is None:
+            await interaction.followup.send(t("admin.target_not_found", id=code(str(target_id))))
+            return
+        summary = await bot.db.guild_data_summary(source_id)
+        if not summary["tags"]:
+            await interaction.followup.send(t("admin.no_server_data", id=code(str(source_id))))
+            return
+        stored_name = None if bot.get_guild(source_id) else await bot.db.guild_name(source_id)
+        source_text = server_label(bot, source_id, stored_name)
+        target_text = server_label(bot, target_id)
+        conflicts = await bot.db.transfer_conflicts(source_id, target_id)
+        overwrite = on_conflict == "overwrite"
+        description = t(
+            "admin.transfer_body",
+            source=source_text,
+            target=target_text,
+            tags=f"{summary['tags']:,}",
+            groups=f"{summary['groups']:,}",
+            aliases=f"{summary['aliases']:,}",
+            files=f"{summary['file_count']:,}",
+            storage=format_size(summary["storage"]),
+            variables=f"{summary['variable_count']:,}",
+            conflicts=f"{len(conflicts):,}",
+            mode=t("admin.conflict_overwrite" if overwrite else "admin.conflict_skip"),
+        )
+        destructive = overwrite and bool(conflicts)
+        if destructive:
+            description += "\n\n" + t("admin.transfer_warning")
+        embed = discord.Embed(
+            title=t("admin.transfer_title"),
+            description=description[:4096],
+            colour=discord.Colour.orange() if destructive else discord.Colour.blurple(),
+        )
+        view = TransferConfirm(
+            bot,
+            interaction.user.id,
+            source_id,
+            target_id,
+            source_text,
+            target_text,
+            overwrite,
+            destructive,
+            embed,
+        )
+        view.message = await interaction.followup.send(embed=embed, view=view, wait=True)
+
+    @admin_group.command(name="export", description=t("command.admin_export"))
+    @app_commands.describe(server=t("option.admin_server"))
+    @app_commands.autocomplete(server=data_servers_autocomplete)
+    async def admin_export(interaction: discord.Interaction, server: str):
+        if not is_bot_owner(bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
+        guild_id = parse_snowflake(server)
+        if guild_id is None:
+            await reply(interaction, t("admin.invalid_server_id"))
+            return
+        await interaction.response.defer(thinking=True)
+        data = await bot.db.guild_export_data(guild_id)
+        if not data["tags"]:
+            await interaction.followup.send(t("admin.no_server_data", id=code(str(guild_id))))
+            return
+        stored_name = None if bot.get_guild(guild_id) else await bot.db.guild_name(guild_id)
+        label = server_label(bot, guild_id, stored_name)
+        try:
+            archive = await asyncio.to_thread(
+                export_guild_zips,
+                guild_id,
+                data["tags"],
+                data["files"],
+                data["groups"],
+                data["variables"],
+                interaction.filesize_limit,
+            )
+        except TransferError as error:
+            await interaction.followup.send(t(str(error)))
+            return
+        if len(archive.parts) == 1:
+            message = t(
+                "admin.export_done",
+                tags=f"{archive.tag_count:,}",
+                files=f"{archive.file_count:,}",
+                variables=f"{archive.variable_count:,}",
+                server=label,
+            )
+        else:
+            message = t(
+                "admin.export_done_parts",
+                tags=f"{archive.tag_count:,}",
+                files=f"{archive.file_count:,}",
+                variables=f"{archive.variable_count:,}",
+                server=label,
+                parts=f"{len(archive.parts):,}",
+            )
+        if archive.oversized_files:
+            message += "\n" + t(
+                "admin.export_oversized",
+                count=f"{len(archive.oversized_files):,}",
+                limit=format_size(interaction.filesize_limit),
+                files=format_oversized_files(archive.oversized_files),
+            )
+        first_name, first_bytes = archive.parts[0]
+        await interaction.followup.send(
+            message[:2000],
+            file=discord.File(io.BytesIO(first_bytes), filename=first_name),
+        )
+        for index, (part_name, part_bytes) in enumerate(archive.parts[1:], 2):
+            await interaction.followup.send(
+                t("admin.export_part", part=index, total=len(archive.parts)),
+                file=discord.File(io.BytesIO(part_bytes), filename=part_name),
+            )
+
+    @admin_group.command(name="leave", description=t("command.admin_leave"))
+    @app_commands.describe(
+        server=t("option.admin_server"),
+        delete_data=t("option.admin_delete_data"),
+    )
+    @app_commands.autocomplete(server=active_servers_autocomplete)
+    async def admin_leave(interaction: discord.Interaction, server: str, delete_data: bool = False):
+        if not is_bot_owner(bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
+        guild_id = parse_snowflake(server)
+        if guild_id is None:
+            await reply(interaction, t("admin.invalid_server_id"))
+            return
+        guild = bot.get_guild(guild_id)
+        if guild is None:
+            await reply(interaction, t("admin.server_not_found", id=code(str(guild_id))))
+            return
+        await interaction.response.defer(thinking=True)
+        summary = await bot.db.guild_data_summary(guild_id)
+        label = server_label(bot, guild_id)
+        members = f"{guild.member_count:,}" if guild.member_count is not None else "?"
+        body_key = (
+            "admin.leave_body_delete"
+            if delete_data and summary["tags"]
+            else "admin.leave_body_no_data"
+            if not summary["tags"]
+            else "admin.leave_body"
+        )
+        embed = discord.Embed(
+            title=t("admin.leave_title"),
+            description=t(
+                body_key,
+                server=label,
+                members=members,
+                tags=f"{summary['tags']:,}",
+                files=f"{summary['file_count']:,}",
+                storage=format_size(summary["storage"]),
+            )[:4096],
+            colour=discord.Colour.red()
+            if delete_data and summary["tags"]
+            else discord.Colour.orange(),
+        )
+        view = LeaveConfirm(
+            bot, interaction.user.id, guild_id, label, summary["tags"], delete_data, embed
+        )
+        view.message = await interaction.followup.send(embed=embed, view=view, wait=True)
+
+    bot.tree.add_command(admin_group)
