@@ -568,3 +568,9 @@ async def test_guild_export_data_and_import_variables(db):
     assert len(server_vars) == 5
     assert await db.variables(new_tag, "server", 10) == {}
     assert await db.variables(new_tag, "user", 55) == {"ukey": "uval"}
+
+    await db.save_guild(10, "Exported Guild")
+    assert await db.delete_guild_data(10) == 2
+    assert await db.delete_guild_data(10) == 0
+    assert await db.guild_name(10) is None
+    assert (await db.guild_export_data(10))["tags"] == []

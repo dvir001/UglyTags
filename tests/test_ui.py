@@ -2893,12 +2893,14 @@ async def test_admin_leave_confirmation_and_execution():
             }
         ),
         on_guild_left=AsyncMock(),
+        delete_guild_data=AsyncMock(return_value=7),
     )
 
     missing = dm_event(user_id=owner)
     await admin_command(bot, "leave").callback(missing, "500000000000000099")
     assert "not in server" in missing.response.send_message.await_args.args[0]
 
+    # Default: keep saved data.
     event = dm_event(user_id=owner)
     await admin_command(bot, "leave").callback(event, str(gid))
     view = event.followup.send.await_args.kwargs["view"]
@@ -2909,9 +2911,28 @@ async def test_admin_leave_confirmation_and_execution():
     await view.confirm.callback(click)
     bot.db.on_guild_left.assert_awaited_once_with(gid, "Leave Me")
     guild.leave.assert_awaited_once()
+    bot.db.delete_guild_data.assert_not_awaited()
     done_embed = click.edit_original_response.await_args.kwargs["embed"]
     assert done_embed.title == ui.t("admin.leave_done_title")
     assert "7 tags" in done_embed.description
+
+    # Optional: delete_data=True leaves and permanently deletes saved data.
+    guild.leave.reset_mock()
+    bot.db.on_guild_left.reset_mock()
+    del_event = dm_event(user_id=owner)
+    await admin_command(bot, "leave").callback(del_event, str(gid), True)
+    del_embed = del_event.followup.send.await_args.kwargs["embed"]
+    del_view = del_event.followup.send.await_args.kwargs["view"]
+    assert del_embed.colour == discord.Colour.red()
+    assert "permanently deleted" in del_embed.description
+
+    del_click = dm_event(user_id=owner)
+    await del_view.confirm.callback(del_click)
+    bot.db.on_guild_left.assert_not_awaited()
+    guild.leave.assert_awaited_once()
+    bot.db.delete_guild_data.assert_awaited_once_with(gid)
+    del_done = del_click.edit_original_response.await_args.kwargs["embed"]
+    assert "permanently deleted" in del_done.description
     await bot.close()
 
 

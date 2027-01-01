@@ -2676,6 +2676,11 @@ class TransferConfirm(OwnedView):
 
     @discord.ui.button(label=t("action.cancel"), style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button):
+        if self.is_finished():
+            return
+        if not is_bot_owner(self.bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
         self.stop()
         self.embed.description = t("admin.transfer_cancelled")
         self.embed.colour = discord.Colour.red()
@@ -2699,6 +2704,7 @@ class LeaveConfirm(OwnedView):
         guild_id: int,
         server_text: str,
         tag_count: int,
+        delete_data: bool,
         embed: discord.Embed,
     ):
         super().__init__(owner_id, CONFIRM_TIMEOUT)
@@ -2706,6 +2712,7 @@ class LeaveConfirm(OwnedView):
         self.guild_id = guild_id
         self.server_text = server_text
         self.tag_count = tag_count
+        self.delete_data = delete_data
         self.embed = embed
 
     @discord.ui.button(label=t("admin.leave_action"), style=discord.ButtonStyle.danger)
@@ -2725,20 +2732,41 @@ class LeaveConfirm(OwnedView):
                 view=None,
             )
             return
-        await self.bot.db.on_guild_left(guild.id, guild.name)
+        if not self.delete_data:
+            await self.bot.db.on_guild_left(guild.id, guild.name)
         await guild.leave()
-        log.info(
-            "Owner %s removed bot from server %s (%s)", interaction.user.id, guild.name, guild.id
-        )
+        if self.delete_data:
+            deleted = await self.bot.db.delete_guild_data(guild.id)
+            log.info(
+                "Owner %s removed bot from server %s (%s) and deleted %s tags",
+                interaction.user.id,
+                guild.name,
+                guild.id,
+                deleted,
+            )
+            key = "admin.leave_done_deleted" if deleted else "admin.leave_done_no_data"
+            description = t(key, server=self.server_text, tags=f"{deleted:,}")
+        else:
+            log.info(
+                "Owner %s removed bot from server %s (%s)",
+                interaction.user.id,
+                guild.name,
+                guild.id,
+            )
+            key = "admin.leave_done" if self.tag_count else "admin.leave_done_no_data"
+            description = t(key, server=self.server_text, tags=f"{self.tag_count:,}")
         self.embed.title = t("admin.leave_done_title")
-        self.embed.description = t(
-            "admin.leave_done", server=self.server_text, tags=f"{self.tag_count:,}"
-        )
+        self.embed.description = description
         self.embed.colour = discord.Colour.green()
         await interaction.edit_original_response(embed=self.embed, view=None)
 
     @discord.ui.button(label=t("action.cancel"), style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button):
+        if self.is_finished():
+            return
+        if not is_bot_owner(self.bot, interaction):
+            await reply(interaction, t("error.bot_owner"))
+            return
         self.stop()
         self.embed.description = t("admin.leave_cancelled", server=self.server_text)
         self.embed.colour = discord.Colour.red()
@@ -3019,9 +3047,12 @@ def register_admin_commands(bot):
             )
 
     @admin_group.command(name="leave", description=t("command.admin_leave"))
-    @app_commands.describe(server=t("option.admin_server"))
+    @app_commands.describe(
+        server=t("option.admin_server"),
+        delete_data=t("option.admin_delete_data"),
+    )
     @app_commands.autocomplete(server=active_servers_autocomplete)
-    async def admin_leave(interaction: discord.Interaction, server: str):
+    async def admin_leave(interaction: discord.Interaction, server: str, delete_data: bool = False):
         if not is_bot_owner(bot, interaction):
             await reply(interaction, t("error.bot_owner"))
             return
@@ -3037,19 +3068,30 @@ def register_admin_commands(bot):
         summary = await bot.db.guild_data_summary(guild_id)
         label = server_label(bot, guild_id)
         members = f"{guild.member_count:,}" if guild.member_count is not None else "?"
+        body_key = (
+            "admin.leave_body_delete"
+            if delete_data and summary["tags"]
+            else "admin.leave_body_no_data"
+            if not summary["tags"]
+            else "admin.leave_body"
+        )
         embed = discord.Embed(
             title=t("admin.leave_title"),
             description=t(
-                "admin.leave_body",
+                body_key,
                 server=label,
                 members=members,
                 tags=f"{summary['tags']:,}",
                 files=f"{summary['file_count']:,}",
                 storage=format_size(summary["storage"]),
             )[:4096],
-            colour=discord.Colour.orange(),
+            colour=discord.Colour.red()
+            if delete_data and summary["tags"]
+            else discord.Colour.orange(),
         )
-        view = LeaveConfirm(bot, interaction.user.id, guild_id, label, summary["tags"], embed)
+        view = LeaveConfirm(
+            bot, interaction.user.id, guild_id, label, summary["tags"], delete_data, embed
+        )
         view.message = await interaction.followup.send(embed=embed, view=view, wait=True)
 
     bot.tree.add_command(admin_group)

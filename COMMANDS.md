@@ -267,8 +267,9 @@ suggestions in autocomplete.
   `files/<tag_id>/<filename>`), which can be imported directly with `/tag import`.
   Automatically splits large servers across multiple ZIP files to stay under Discord's
   DM upload limit, and reports any individual files that exceed that limit.
-- `/admin leave server`: makes the bot leave a server after confirmation. Saved tag
-  data is kept in PostgreSQL so it can still be exported or transferred afterward.
+- `/admin leave server [delete_data]`: makes the bot leave a server after confirmation.
+  Saved tag data is kept in PostgreSQL by default so it can still be exported or
+  transferred afterward, or permanently deleted when `delete_data` is `True`.
 
 ## Permissions
 

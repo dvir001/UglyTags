@@ -850,32 +850,49 @@ class Database:
                 )
         return {"moved": len(moved_ids), "skipped": skipped_count, "overwritten": overwritten}
 
+    async def delete_guild_data(self, guild_id: int) -> int:
+        async with self.pool.connection() as connection, connection.transaction():
+            deleted = await connection.execute("DELETE FROM tags WHERE guild_id = %s", (guild_id,))
+            await connection.execute("DELETE FROM guild_info WHERE guild_id = %s", (guild_id,))
+            return deleted.rowcount
+
     async def guild_export_data(self, guild_id: int) -> dict:
-        tags = await self.fetchall(
-            f"SELECT {TAG_COLUMNS} FROM {TAG_FROM} WHERE t.guild_id = %s ORDER BY lower(t.name)",
-            (guild_id,),
-        )
-        file_rows = await self.fetchall(
-            """SELECT f.tag_id, f.filename, f.data
-               FROM tag_files f JOIN tags t ON t.id = f.tag_id
-               WHERE t.guild_id = %s
-               ORDER BY f.tag_id, f.filename""",
-            (guild_id,),
-        )
-        group_rows = await self.fetchall(
-            """SELECT m.group_id, m.tag_id
-               FROM tag_group_members m JOIN tags t ON t.id = m.group_id
-               WHERE t.guild_id = %s
-               ORDER BY m.group_id, m.tag_id""",
-            (guild_id,),
-        )
-        variable_rows = await self.fetchall(
-            """SELECT v.tag_id, v.scope, v.storage_id, v.name, v.value
-               FROM tag_variables v JOIN tags t ON t.id = v.tag_id
-               WHERE t.guild_id = %s
-               ORDER BY v.tag_id, v.scope, v.storage_id, v.name""",
-            (guild_id,),
-        )
+        async with self.pool.connection() as connection, connection.transaction():
+            await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            tags = await (
+                await connection.execute(
+                    f"SELECT {TAG_COLUMNS} FROM {TAG_FROM} WHERE t.guild_id = %s "
+                    "ORDER BY lower(t.name)",
+                    (guild_id,),
+                )
+            ).fetchall()
+            file_rows = await (
+                await connection.execute(
+                    """SELECT f.tag_id, f.filename, f.data
+                       FROM tag_files f JOIN tags t ON t.id = f.tag_id
+                       WHERE t.guild_id = %s
+                       ORDER BY f.tag_id, f.filename""",
+                    (guild_id,),
+                )
+            ).fetchall()
+            group_rows = await (
+                await connection.execute(
+                    """SELECT m.group_id, m.tag_id
+                       FROM tag_group_members m JOIN tags t ON t.id = m.group_id
+                       WHERE t.guild_id = %s
+                       ORDER BY m.group_id, m.tag_id""",
+                    (guild_id,),
+                )
+            ).fetchall()
+            variable_rows = await (
+                await connection.execute(
+                    """SELECT v.tag_id, v.scope, v.storage_id, v.name, v.value
+                       FROM tag_variables v JOIN tags t ON t.id = v.tag_id
+                       WHERE t.guild_id = %s
+                       ORDER BY v.tag_id, v.scope, v.storage_id, v.name""",
+                    (guild_id,),
+                )
+            ).fetchall()
         files: dict[int, dict[str, bytes]] = {}
         for row in file_rows:
             files.setdefault(row["tag_id"], {})[row["filename"]] = row["data"]
