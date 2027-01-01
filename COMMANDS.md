@@ -174,8 +174,9 @@ pruning.
 ## Import and Export
 
 - `/tag export [content] [name] [user]`: exports matching tags as JSON.
-- `/tag import file`: imports a NotSoBot or UglyTags export. To move your tags to
-  another server, run `/tag export` in the old server and `/tag import` in the new one.
+- `/tag import file`: imports a NotSoBot or UglyTags JSON export, or a ZIP archive
+  from `/admin export`. To move your tags to another server, run `/tag export` in the
+  old server and `/tag import` in the new one.
 
 The file format and limits are described in the README's
 [Import and Export](README.md#import-and-export) section.
@@ -242,6 +243,32 @@ format as the ranking, across as many pages as needed, with "Remove these tags",
 Cancel, and Export buttons. Removing deletes exactly the listed tags; nothing happens if
 no button is pressed within five minutes. Aliases and groups can be pruned like any
 tag, and pruning a tag also removes its aliases.
+
+## Bot Owner Admin Commands (DM Only)
+
+Available only in private DMs with the bot to Discord users whose IDs are listed in
+`BOT_OWNER_IDS` (comma-separated in `.env`). Non-owners are rejected and see no server
+suggestions in autocomplete.
+
+- `/admin servers [status]`: lists every server the bot is currently in (with name, ID,
+  member count, tag count, and storage) and any servers the bot has left that still
+  have saved tag data in PostgreSQL. Server names are remembered when the bot joins,
+  renames, or leaves a server; servers left before this tracking show as "Unknown
+  server" with their ID. Filter by `All` (default), `Active servers`, or `Left servers
+  with saved data`.
+- `/admin transfer source_server target_server [on_conflict]`: moves all saved data
+  (tags, aliases, groups, stored files, stored variables, and use history) from one
+  server to another server the bot is currently in, preserving tag IDs and remapping
+  server-scoped variables. `on_conflict` chooses whether conflicting tag names in the
+  destination are skipped (default, keeping conflicting tags and their aliases in the
+  source server) or overwritten. Always asks for confirmation first.
+- `/admin export server`: exports all saved data for an active or left server as a
+  structured ZIP archive (`tags.json`, `variables.json`, and raw files under
+  `files/<tag_id>/<filename>`), which can be imported directly with `/tag import`.
+  Automatically splits large servers across multiple ZIP files to stay under Discord's
+  DM upload limit, and reports any individual files that exceed that limit.
+- `/admin leave server`: makes the bot leave a server after confirmation. Saved tag
+  data is kept in PostgreSQL so it can still be exported or transferred afterward.
 
 ## Permissions
 

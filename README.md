@@ -6,9 +6,11 @@ PostgreSQL. Licensed under MIT.
 
 ## Commands
 
-Commands work in servers only, using slash commands, `.t` chat commands, and a message
-Apps shortcut. Tags belong to the server they were created in. Tag names are 1-100
-characters and are matched case-insensitively.
+Tag commands work in servers only, using slash commands, `.t` chat commands, and a
+message Apps shortcut. Tags belong to the server they were created in. Tag names are
+1-100 characters and are matched case-insensitively. Bot owners listed in
+`BOT_OWNER_IDS` also have DM-only `/admin` commands for managing servers and server
+data.
 
 Slash management replies are private; chat management replies and tags run with `/t`,
 `/tag random`, or `.t` post publicly. Every public tag message has a red trash can
@@ -139,12 +141,14 @@ field, and groups list their tag IDs in an extra `uglytags_group_members` field.
 Exporting an alias or group also exports the tags it points to. An export larger than
 the server's upload limit is refused; use filters to split it.
 
-Import accepts NotSoBot or UglyTags exports up to `MAX_IMPORT_MB` (default 50 MB). It
-keeps names, owners, uses, dates, aliases, groups, and tag IDs (new IDs are assigned
-on collision). `{attach:...}` links to Discord attachments are downloaded into
-PostgreSQL four at a time, refreshing expired links through Discord, up to
-`MAX_IMPORT_DOWNLOADS` links (default 500) and `MAX_IMPORT_DOWNLOAD_MB` of data
-(default 200 MB) per import. Links over those limits or that cannot be downloaded
+Import accepts NotSoBot or UglyTags JSON exports, as well as structured ZIP archives
+produced by `/admin export` (containing `tags.json`, `variables.json`, and raw files
+under `files/`), up to `MAX_IMPORT_MB` (default 50 MB). It keeps names, owners, uses,
+dates, aliases, groups, tag IDs (new IDs are assigned on collision), and stored
+variables from ZIP exports (remapping server-scoped variables to the destination
+server). `{attach:...}` links to Discord attachments are downloaded into PostgreSQL
+four at a time, refreshing expired links through Discord, up to `MAX_IMPORT_DOWNLOADS`
+links (default 500) and `MAX_IMPORT_DOWNLOAD_MB` of data (default 200 MB) per import. Links over those limits or that cannot be downloaded
 remain as links. Downloaded files are held in memory until the import is saved, so
 size `MAX_IMPORT_DOWNLOAD_MB` to the host's free memory. For a large one-time
 migration, raise these in `.env`, restart the bot, import, and then lower them again.
@@ -175,9 +179,12 @@ For local execution, change the database hostname from `uglytags-db` to the
 hostname of your PostgreSQL instance. No Docker installation is required on a
 development machine. Set optional `DISCORD_TEST_GUILD_ID` for immediate command
 registration in one server; otherwise commands are registered globally and may take
-time to propagate. Production should leave this unset. The bot creates its schema on
-startup and applies migrations automatically, such as adding tag groups to a
-version one database. Back up the database before upgrading.
+time to propagate. Production should leave this unset. Set optional `BOT_OWNER_IDS` to
+a comma-separated list of Discord user IDs to grant access to the DM-only `/admin`
+commands (DM commands require global command sync, so leave `DISCORD_TEST_GUILD_ID`
+unset to use them). The bot creates its schema on startup and applies migrations
+automatically, such as adding tag groups to a version one database. Back up the
+database before upgrading.
 
 ## Deployment
 

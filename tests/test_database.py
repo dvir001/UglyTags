@@ -433,3 +433,138 @@ async def test_dead_links_track_expiry_and_cascade(db):
     await db.record_dead_link(tag_id, url)
     await db.delete(tag_id)
     assert await db.fetchall("SELECT url FROM dead_links WHERE tag_id = %s", (tag_id,)) == []
+
+
+async def test_guild_info_sync_leave_and_summaries(db):
+    await db.sync_guilds([(10, "Active A"), (20, "Active B"), (30, "Empty Left")])
+    await db.create_tag(new_id(), 10, "a", "body", 7, {"a.txt": b"1234"})
+    await db.create_tag(new_id(), 20, "b", "body", 7)
+    await db.create_tag(new_id(), 40, "unknown_left", "body", 7)
+    await db.set_variable((await db.get_tag(10, "a"))["id"], "server", 10, "k", "v")
+
+    await db.on_guild_left(20, "Active B Renamed")
+    await db.on_guild_left(30, "Empty Left")
+    assert await db.guild_name(20) == "Active B Renamed"
+    assert await db.guild_name(30) is None
+
+    await db.sync_guilds([(10, "Active A Updated")])
+    assert await db.guild_name(10) == "Active A Updated"
+    assert await db.guild_name(20) == "Active B Renamed"
+    assert await db.guild_name(40) is None
+
+    summaries = {row["guild_id"]: row for row in await db.guild_summaries()}
+    assert set(summaries) == {10, 20, 40}
+    assert summaries[10]["name"] == "Active A Updated" and summaries[10]["file_count"] == 1
+    assert summaries[20]["name"] == "Active B Renamed" and summaries[20]["tags"] == 1
+    assert summaries[40]["name"] is None
+
+    detail = await db.guild_data_summary(10)
+    assert (detail["tags"], detail["file_count"], detail["variable_count"]) == (1, 1, 1)
+
+
+async def test_transfer_guild_skip_preserves_integrity_and_remaps_data(db):
+    shared_src, shared_alias = new_id(), new_id()
+    unique_src, unique_alias = new_id(), new_id()
+    group_src, group_conflict = new_id(), new_id()
+    shared_dst, group_dst = new_id(), new_id()
+
+    await db.create_tag(shared_src, 100, "shared", "src body", 7, {"s.txt": b"src"})
+    await db.save_alias(shared_alias, 100, "shared_alias", 7, shared_src)
+    await db.create_tag(unique_src, 100, "unique", "u body", 7, {"u.txt": b"uniq"})
+    await db.save_alias(unique_alias, 100, "unique_alias", 7, unique_src)
+    await db.create_group(group_src, 100, "grp_move", 7, unique_src)
+    await db.add_member(group_src, shared_src)
+    await db.create_group(group_conflict, 100, "grp_conflict", 7, unique_src)
+    await db.add_member(group_conflict, shared_src)
+    await db.set_variable(unique_src, "server", 100, "count", "42")
+    await db.set_variable(unique_src, "user", 7, "score", "9")
+    await db.use(await db.get_tag_by_id(unique_src), 100, 99)
+
+    await db.create_tag(shared_dst, 200, "SHARED", "dst body", 8)
+    await db.create_tag(group_dst, 200, "grp_conflict", "dst group collision", 8)
+
+    assert await db.transfer_conflicts(100, 200) == ["grp_conflict", "shared"]
+    result = await db.transfer_guild(100, 200, overwrite=False)
+    assert result == {"moved": 3, "skipped": 3, "overwritten": 0}
+
+    assert (await db.get_tag(200, "shared"))["id"] == shared_dst
+    assert (await db.get_tag(100, "shared"))["id"] == shared_src
+    assert (await db.get_tag(100, "shared_alias"))["id"] == shared_alias
+    assert (await db.get_tag(200, "unique"))["id"] == unique_src
+    assert (await db.get_tag(200, "unique_alias"))["reference_id"] == unique_src
+    assert await db.file(unique_src, "u.txt") == b"uniq"
+    assert await db.get_variable(unique_src, "server", 200, "count") == "42"
+    assert await db.get_variable(unique_src, "server", 100, "count") is None
+    assert await db.get_variable(unique_src, "user", 7, "score") == "9"
+    assert [m["id"] for m in await db.group_members(group_src)] == [unique_src]
+    assert [m["id"] for m in await db.group_members(group_conflict)] == [shared_src]
+    assert (await db.server_stats(200, None))["period_uses"] == 1
+    assert (await db.server_stats(100, None))["period_uses"] == 0
+
+
+async def test_transfer_guild_overwrite_moves_all_data(db):
+    src_tag, src_alias = new_id(), new_id()
+    dst_conflict, dst_keep = new_id(), new_id()
+
+    await db.create_tag(src_tag, 100, "hello", "from source", 7, {"a.txt": b"hi"})
+    await db.save_alias(src_alias, 100, "hi", 7, src_tag)
+    await db.set_variable(src_tag, "server", 100, "key", "val")
+    await db.use(await db.get_tag_by_id(src_tag), 100, 7)
+
+    await db.create_tag(dst_conflict, 200, "HELLO", "old target", 8)
+    await db.create_tag(dst_keep, 200, "keepme", "stay", 8)
+
+    result = await db.transfer_guild(100, 200, overwrite=True)
+    assert result == {"moved": 2, "skipped": 0, "overwritten": 1}
+    assert await db.search(100) == []
+    assert (await db.get_tag(200, "hello"))["id"] == src_tag
+    assert (await db.get_tag(200, "hi"))["reference_id"] == src_tag
+    assert (await db.get_tag(200, "keepme"))["id"] == dst_keep
+    assert await db.get_variable(src_tag, "server", 200, "key") == "val"
+    assert (await db.server_stats(200, None))["period_uses"] == 1
+
+
+async def test_guild_export_data_and_import_variables(db):
+    tag_id, group_id = new_id(), new_id()
+    await db.create_tag(tag_id, 10, "t1", "{attach:a.txt}", 7, {"a.txt": b"data"})
+    await db.create_group(group_id, 10, "g1", 7, tag_id)
+    await db.set_variable(tag_id, "server", 10, "skey", "sval")
+    await db.set_variable(tag_id, "user", 55, "ukey", "uval")
+
+    exported = await db.guild_export_data(10)
+    assert [row["name"] for row in exported["tags"]] == ["g1", "t1"]
+    assert exported["files"] == {tag_id: {"a.txt": b"data"}}
+    assert exported["groups"] == {group_id: [tag_id]}
+    assert len(exported["variables"][tag_id]) == 2
+
+    new_tag = new_id()
+    now = datetime.now(UTC)
+    imported = await db.import_tags(
+        20,
+        [
+            {
+                "id": new_tag,
+                "name": "t1",
+                "content": "body",
+                "owner_id": 7,
+                "reference_id": None,
+                "uses": 1,
+                "created_at": now,
+                "edited_at": None,
+                "last_used_at": None,
+                "files": {},
+                "is_group": False,
+                "members": [],
+                "variables": [
+                    {"scope": "server", "storage_id": 10, "name": f"k{i}", "value": f"v{i}"}
+                    for i in range(7)
+                ]
+                + [{"scope": "user", "storage_id": 55, "name": "ukey", "value": "uval"}],
+            }
+        ],
+    )
+    assert imported == ["t1"]
+    server_vars = await db.variables(new_tag, "server", 20)
+    assert len(server_vars) == 5
+    assert await db.variables(new_tag, "server", 10) == {}
+    assert await db.variables(new_tag, "user", 55) == {"ukey": "uval"}

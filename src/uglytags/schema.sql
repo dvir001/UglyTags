@@ -80,3 +80,10 @@ CREATE TABLE IF NOT EXISTS dead_links (
     first_failed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tag_id, url)
 );
+
+-- Migration 6: remember server names so left servers with retained data stay identifiable.
+CREATE TABLE IF NOT EXISTS guild_info (
+    guild_id BIGINT PRIMARY KEY,
+    name TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

@@ -657,6 +657,22 @@ class Database:
                 imported.append(tag["name"])
                 imported_ids.add(tag["id"])
                 await self._store_files(connection, tag["id"], tag["files"], None)
+                counts: dict[tuple[str, int], int] = {}
+                for variable in tag.get("variables") or ():
+                    scope = variable["scope"]
+                    storage_id = guild_id if scope == "server" else variable["storage_id"]
+                    bucket = (scope, storage_id)
+                    if counts.get(bucket, 0) >= MAX_STORAGE_AMOUNT:
+                        continue
+                    var_cursor = await connection.execute(
+                        """INSERT INTO tag_variables (tag_id, scope, storage_id, name, value)
+                           VALUES (%s, %s, %s, %s, %s)
+                           ON CONFLICT (tag_id, scope, storage_id, name) DO NOTHING
+                           RETURNING name""",
+                        (tag["id"], scope, storage_id, variable["name"], variable["value"]),
+                    )
+                    if await var_cursor.fetchone() is not None:
+                        counts[bucket] = counts.get(bucket, 0) + 1
             group_ids = {tag["id"] for tag in tags if tag["is_group"]}
             excluded = group_ids | {tag["id"] for tag in tags if tag["reference_id"] in group_ids}
             for tag in tags:
@@ -674,3 +690,199 @@ class Database:
                         (tag["id"], member),
                     )
         return imported
+
+    async def save_guild(self, guild_id: int, name: str):
+        await self.execute(
+            """INSERT INTO guild_info (guild_id, name, updated_at)
+               VALUES (%s, %s, now())
+               ON CONFLICT (guild_id) DO UPDATE SET name = EXCLUDED.name, updated_at = now()""",
+            (guild_id, name),
+        )
+
+    async def sync_guilds(self, guilds: list[tuple[int, str]]):
+        active_ids = [guild_id for guild_id, _ in guilds]
+        async with self.pool.connection() as connection, connection.transaction():
+            if guilds:
+                async with connection.cursor() as cursor:
+                    await cursor.executemany(
+                        """INSERT INTO guild_info (guild_id, name, updated_at)
+                           VALUES (%s, %s, now())
+                           ON CONFLICT (guild_id)
+                           DO UPDATE SET name = EXCLUDED.name, updated_at = now()""",
+                        guilds,
+                    )
+            await connection.execute(
+                """DELETE FROM guild_info
+                   WHERE NOT (guild_id = ANY(%s::bigint[]))
+                     AND NOT EXISTS (
+                         SELECT 1 FROM tags WHERE tags.guild_id = guild_info.guild_id
+                     )""",
+                (active_ids,),
+            )
+
+    async def on_guild_left(self, guild_id: int, name: str):
+        async with self.pool.connection() as connection, connection.transaction():
+            cursor = await connection.execute(
+                "SELECT EXISTS (SELECT 1 FROM tags WHERE guild_id = %s) AS has_tags",
+                (guild_id,),
+            )
+            if (await cursor.fetchone())["has_tags"]:
+                await connection.execute(
+                    """INSERT INTO guild_info (guild_id, name, updated_at)
+                       VALUES (%s, %s, now())
+                       ON CONFLICT (guild_id)
+                       DO UPDATE SET name = EXCLUDED.name, updated_at = now()""",
+                    (guild_id, name),
+                )
+            else:
+                await connection.execute("DELETE FROM guild_info WHERE guild_id = %s", (guild_id,))
+
+    async def guild_name(self, guild_id: int) -> str | None:
+        row = await self.fetchone("SELECT name FROM guild_info WHERE guild_id = %s", (guild_id,))
+        return row["name"] if row else None
+
+    async def guild_summaries(self) -> list[dict]:
+        return await self.fetchall(
+            f"""SELECT s.guild_id, g.name, count(*) AS tags,
+                    COALESCE(sum(s.file_count), 0) AS file_count,
+                    COALESCE(sum({SIZE_TOTAL}), 0) AS storage
+                FROM (SELECT t.guild_id, {SIZE_COLUMNS} FROM tags t) s
+                LEFT JOIN guild_info g ON g.guild_id = s.guild_id
+                GROUP BY s.guild_id, g.name
+                ORDER BY tags DESC, s.guild_id"""
+        )
+
+    async def guild_data_summary(self, guild_id: int) -> dict:
+        return await self.fetchone(
+            f"""SELECT count(*) AS tags,
+                    count(*) FILTER (WHERE is_group) AS groups,
+                    count(*) FILTER (WHERE reference_id IS NOT NULL) AS aliases,
+                    COALESCE(sum(file_count), 0) AS file_count,
+                    COALESCE(sum({SIZE_TOTAL}), 0) AS storage,
+                    (SELECT count(*) FROM tag_variables v JOIN tags vt ON vt.id = v.tag_id
+                        WHERE vt.guild_id = %s) AS variable_count
+                FROM (
+                    SELECT t.is_group, t.reference_id, {SIZE_COLUMNS}
+                    FROM tags t WHERE t.guild_id = %s
+                ) s""",
+            (guild_id, guild_id),
+        )
+
+    async def transfer_conflicts(self, source_guild_id: int, target_guild_id: int) -> list[str]:
+        rows = await self.fetchall(
+            """SELECT s.name FROM tags s
+               JOIN tags d ON d.guild_id = %s AND lower(d.name) = lower(s.name)
+               WHERE s.guild_id = %s
+               ORDER BY lower(s.name)""",
+            (target_guild_id, source_guild_id),
+        )
+        return [row["name"] for row in rows]
+
+    async def transfer_guild(
+        self, source_guild_id: int, target_guild_id: int, *, overwrite: bool = False
+    ) -> dict:
+        if source_guild_id == target_guild_id:
+            raise ValueError("Source and target servers must be different")
+        async with self.pool.connection() as connection, connection.transaction():
+            await connection.execute(
+                "SELECT id FROM tags WHERE guild_id IN (%s, %s) ORDER BY id FOR UPDATE",
+                (source_guild_id, target_guild_id),
+            )
+            if overwrite:
+                deleted = await connection.execute(
+                    """DELETE FROM tags d
+                       USING tags s
+                       WHERE d.guild_id = %s AND s.guild_id = %s
+                         AND lower(d.name) = lower(s.name)""",
+                    (target_guild_id, source_guild_id),
+                )
+                overwritten = deleted.rowcount
+                moved = await connection.execute(
+                    "UPDATE tags SET guild_id = %s WHERE guild_id = %s RETURNING id",
+                    (target_guild_id, source_guild_id),
+                )
+                moved_ids = [row["id"] for row in await moved.fetchall()]
+                skipped_count = 0
+            else:
+                overwritten = 0
+                source_cursor = await connection.execute(
+                    "SELECT id, name, reference_id FROM tags WHERE guild_id = %s",
+                    (source_guild_id,),
+                )
+                source_rows = await source_cursor.fetchall()
+                target_cursor = await connection.execute(
+                    "SELECT lower(name) AS name FROM tags WHERE guild_id = %s",
+                    (target_guild_id,),
+                )
+                target_names = {row["name"] for row in await target_cursor.fetchall()}
+                skipped = {row["id"] for row in source_rows if row["name"].lower() in target_names}
+                changed = True
+                while changed:
+                    changed = False
+                    for row in source_rows:
+                        if row["id"] not in skipped and row["reference_id"] in skipped:
+                            skipped.add(row["id"])
+                            changed = True
+                moved_ids = [row["id"] for row in source_rows if row["id"] not in skipped]
+                skipped_count = len(skipped)
+                if moved_ids:
+                    if skipped:
+                        skipped_list = list(skipped)
+                        await connection.execute(
+                            """DELETE FROM tag_group_members
+                               WHERE (group_id = ANY(%s) AND tag_id = ANY(%s))
+                                  OR (group_id = ANY(%s) AND tag_id = ANY(%s))""",
+                            (moved_ids, skipped_list, skipped_list, moved_ids),
+                        )
+                    await connection.execute(
+                        "UPDATE tags SET guild_id = %s WHERE id = ANY(%s)",
+                        (target_guild_id, moved_ids),
+                    )
+            if moved_ids:
+                await connection.execute(
+                    "UPDATE tag_uses SET guild_id = %s WHERE tag_id = ANY(%s)",
+                    (target_guild_id, moved_ids),
+                )
+                await connection.execute(
+                    """UPDATE tag_variables SET storage_id = %s
+                       WHERE tag_id = ANY(%s) AND scope = 'server' AND storage_id = %s""",
+                    (target_guild_id, moved_ids, source_guild_id),
+                )
+        return {"moved": len(moved_ids), "skipped": skipped_count, "overwritten": overwritten}
+
+    async def guild_export_data(self, guild_id: int) -> dict:
+        tags = await self.fetchall(
+            f"SELECT {TAG_COLUMNS} FROM {TAG_FROM} WHERE t.guild_id = %s ORDER BY lower(t.name)",
+            (guild_id,),
+        )
+        file_rows = await self.fetchall(
+            """SELECT f.tag_id, f.filename, f.data
+               FROM tag_files f JOIN tags t ON t.id = f.tag_id
+               WHERE t.guild_id = %s
+               ORDER BY f.tag_id, f.filename""",
+            (guild_id,),
+        )
+        group_rows = await self.fetchall(
+            """SELECT m.group_id, m.tag_id
+               FROM tag_group_members m JOIN tags t ON t.id = m.group_id
+               WHERE t.guild_id = %s
+               ORDER BY m.group_id, m.tag_id""",
+            (guild_id,),
+        )
+        variable_rows = await self.fetchall(
+            """SELECT v.tag_id, v.scope, v.storage_id, v.name, v.value
+               FROM tag_variables v JOIN tags t ON t.id = v.tag_id
+               WHERE t.guild_id = %s
+               ORDER BY v.tag_id, v.scope, v.storage_id, v.name""",
+            (guild_id,),
+        )
+        files: dict[int, dict[str, bytes]] = {}
+        for row in file_rows:
+            files.setdefault(row["tag_id"], {})[row["filename"]] = row["data"]
+        groups: dict[int, list[int]] = {}
+        for row in group_rows:
+            groups.setdefault(row["group_id"], []).append(row["tag_id"])
+        variables: dict[int, list[dict]] = {}
+        for row in variable_rows:
+            variables.setdefault(row["tag_id"], []).append(row)
+        return {"tags": tags, "files": files, "groups": groups, "variables": variables}

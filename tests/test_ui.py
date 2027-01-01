@@ -2,6 +2,7 @@ import asyncio
 import gc
 import itertools
 import json
+import random
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, call
@@ -11,7 +12,7 @@ import discord
 import pytest
 
 from uglytags import ui
-from uglytags.bot import UglyTags, parse_import_limits
+from uglytags.bot import UglyTags, parse_import_limits, parse_owner_ids
 from uglytags.transfer import ImportLimits
 from uglytags.ui import TagModal, format_size, name_candidates, save_tag, send_export
 
@@ -118,6 +119,7 @@ async def test_commands_and_intents():
     assert {command.name for command in bot.tree.get_commands()} == {
         "t",
         "tag",
+        "admin",
         "\U0001f4ac Tag reply",
     }
     shortcut = bot.tree.get_command("\U0001f4ac Tag reply", type=discord.AppCommandType.message)
@@ -144,15 +146,26 @@ async def test_commands_and_intents():
         "tag export",
         "tag import",
     }
+    admin = bot.tree.get_command("admin")
+    assert not admin.guild_only
+    assert admin.allowed_contexts.to_array() == [discord.app_commands.AppCommandContext.DM_CHANNEL]
+    assert admin.allowed_installs.to_array() == [discord.app_commands.AppInstallationType.GUILD]
+    assert {command.qualified_name for command in admin.walk_commands()} == {
+        "admin servers",
+        "admin transfer",
+        "admin export",
+        "admin leave",
+    }
     assert (
         bot.intents.guild_messages
         and bot.intents.members
         and bot.intents.presences
         and bot.intents.message_content
     )
-    payload = group.to_dict(bot.tree)
-    for option in payload["options"]:
-        assert len(option["description"]) <= 100
+    for top in (group, admin):
+        payload = top.to_dict(bot.tree)
+        for option in payload["options"]:
+            assert len(option["description"]) <= 100
     await bot.close()
 
 
@@ -2530,3 +2543,413 @@ def test_slash_tracking_stops_before_the_token_expires():
     event.created_at = datetime.now(UTC) - timedelta(seconds=ui.render.REPLY_WINDOW - 10)
     ui.render.REPLIES.put_interaction(event, AsyncMock())
     assert ui.render.REPLIES.get(event.id) is None
+
+
+def test_parse_owner_ids():
+    assert parse_owner_ids(None) == frozenset()
+    assert parse_owner_ids("   ") == frozenset()
+    assert parse_owner_ids("111111111111111111") == frozenset({111111111111111111})
+    assert parse_owner_ids(" 111111111111111111 , 222222222222222222 , ") == frozenset(
+        {111111111111111111, 222222222222222222}
+    )
+    for bad in ("abc", "123", "99999999999999999999", "111111111111111111,nope"):
+        with pytest.raises(ValueError, match="BOT_OWNER_IDS"):
+            parse_owner_ids(bad)
+
+
+def dm_event(user_id=111111111111111111, *, guild=None, filesize_limit=10_000_000):
+    event = interaction(user_id=user_id)
+    event.guild = guild
+    event.guild_id = guild.id if guild else None
+    event.filesize_limit = filesize_limit
+    event.edit_original_response = AsyncMock()
+    return event
+
+
+def admin_command(bot, name):
+    return bot.tree.get_command("admin").get_command(name)
+
+
+async def test_setup_hook_excludes_dm_commands_from_test_guild(monkeypatch):
+    bot = UglyTags("postgresql://localhost/test", test_guild_id=123456789012345678)
+    bot.db.open = AsyncMock()
+    bot.db.close = AsyncMock()
+    bot.tree.sync = AsyncMock()
+    monkeypatch.setattr(bot.cleanup, "start", MagicMock())
+    monkeypatch.setattr(bot.cleanup, "cancel", MagicMock())
+    await bot.setup_hook()
+    guild = discord.Object(id=123456789012345678)
+    guild_command_names = {cmd.name for cmd in bot.tree.get_commands(guild=guild)}
+    assert "admin" not in guild_command_names
+    assert {"t", "tag", "\U0001f4ac Tag reply"} == guild_command_names
+    bot.tree.sync.assert_awaited_once_with(guild=guild)
+    await bot.close()
+
+
+async def test_guild_lifecycle_events_update_guild_info():
+    g1 = SimpleNamespace(id=111111111111111111, name="Alpha")
+    g2 = SimpleNamespace(id=222222222222222222, name="Beta")
+    bot = UglyTags("postgresql://localhost/test")
+    bot.db = SimpleNamespace(
+        close=AsyncMock(),
+        sync_guilds=AsyncMock(),
+        save_guild=AsyncMock(),
+        on_guild_left=AsyncMock(),
+    )
+    bot._connection._guilds = {g1.id: g1, g2.id: g2}
+    await bot.on_ready()
+    bot.db.sync_guilds.assert_awaited_once_with([(g1.id, "Alpha"), (g2.id, "Beta")])
+    await bot.on_guild_join(g1)
+    bot.db.save_guild.assert_awaited_with(g1.id, "Alpha")
+    bot.db.save_guild.reset_mock()
+    await bot.on_guild_update(
+        SimpleNamespace(id=g1.id, name="Alpha"), SimpleNamespace(id=g1.id, name="Alpha")
+    )
+    bot.db.save_guild.assert_not_awaited()
+    await bot.on_guild_update(
+        SimpleNamespace(id=g1.id, name="Alpha"), SimpleNamespace(id=g1.id, name="Alpha 2")
+    )
+    bot.db.save_guild.assert_awaited_once_with(g1.id, "Alpha 2")
+    await bot.on_guild_remove(g2)
+    bot.db.on_guild_left.assert_awaited_once_with(g2.id, "Beta")
+    await bot.close()
+
+
+async def test_admin_commands_require_bot_owner_in_dm():
+    owner = 111111111111111111
+    stranger = 999999999999999999
+    guild = SimpleNamespace(id=555555555555555555, name="Server", member_count=10)
+    bot = UglyTags("postgresql://localhost/test", owner_ids=[owner])
+    bot.db = SimpleNamespace(close=AsyncMock(), guild_summaries=AsyncMock(return_value=[]))
+    bot._connection._guilds = {guild.id: guild}
+
+    # Non-owner in DM is rejected across all /admin commands.
+    for cmd_name, args in (
+        ("servers", ("all",)),
+        ("transfer", ("555555555555555555", "666666666666666666", "skip")),
+        ("export", ("555555555555555555",)),
+        ("leave", ("555555555555555555",)),
+    ):
+        event = dm_event(user_id=stranger)
+        await admin_command(bot, cmd_name).callback(event, *args)
+        assert event.response.send_message.await_args.args[0] == ui.t("error.bot_owner")
+
+    # Even an owner cannot run /admin inside a guild channel.
+    guild_event = dm_event(user_id=owner, guild=guild)
+    await admin_command(bot, "servers").callback(guild_event, "all")
+    assert guild_event.response.send_message.await_args.args[0] == ui.t("error.bot_owner")
+
+    # Non-owner gets zero autocomplete results so server names/IDs are never leaked.
+    leave_cmd = admin_command(bot, "leave")
+    assert await leave_cmd._params["server"].autocomplete(dm_event(user_id=stranger), "") == []
+    export_cmd = admin_command(bot, "export")
+    assert await export_cmd._params["server"].autocomplete(dm_event(user_id=stranger), "") == []
+    bot.db.guild_summaries.assert_not_awaited()
+    await bot.close()
+
+
+async def test_admin_servers_lists_active_left_filters_and_pagination():
+    owner = 111111111111111111
+    active_guild = SimpleNamespace(id=200000000000000001, name="Active Server", member_count=42)
+    bot = UglyTags("postgresql://localhost/test", owner_ids=[owner])
+    bot._connection._guilds = {active_guild.id: active_guild}
+    bot.db = SimpleNamespace(
+        close=AsyncMock(),
+        guild_summaries=AsyncMock(
+            return_value=[
+                {
+                    "guild_id": active_guild.id,
+                    "name": "Active Server",
+                    "tags": 12,
+                    "file_count": 2,
+                    "storage": 5000,
+                },
+                {
+                    "guild_id": 200000000000000002,
+                    "name": "Old Server",
+                    "tags": 5,
+                    "file_count": 1,
+                    "storage": 2000,
+                },
+                {
+                    "guild_id": 200000000000000003,
+                    "name": None,
+                    "tags": 1,
+                    "file_count": 0,
+                    "storage": 100,
+                },
+            ]
+        ),
+    )
+
+    event = dm_event(user_id=owner)
+    await admin_command(bot, "servers").callback(event, "all")
+    embed = event.followup.send.await_args.kwargs["embed"]
+    assert embed.title == "Servers (1 active, 2 left with data)"
+    assert "Active Server" in embed.description
+    assert "200000000000000001" in embed.description
+    assert "Old Server" in embed.description
+    assert "Unknown server" in embed.description
+    assert "[left]" in embed.description
+    assert event.followup.send.await_args.kwargs["view"] is discord.utils.MISSING
+
+    left_event = dm_event(user_id=owner)
+    await admin_command(bot, "servers").callback(left_event, "left")
+    left_embed = left_event.followup.send.await_args.kwargs["embed"]
+    assert left_embed.title == "Left servers with saved data (2)"
+    assert "Active Server" not in left_embed.description
+
+    active_event = dm_event(user_id=owner)
+    await admin_command(bot, "servers").callback(active_event, "active")
+    active_embed = active_event.followup.send.await_args.kwargs["embed"]
+    assert active_embed.title == "Active servers (1)"
+    assert "Old Server" not in active_embed.description
+
+    # Pagination activates when there are more than DETAIL_PAGE_SIZE servers.
+    bot._connection._guilds = {
+        200000000000000100 + idx: SimpleNamespace(
+            id=200000000000000100 + idx, name=f"Server {idx:02}", member_count=idx
+        )
+        for idx in range(12)
+    }
+    bot.db.guild_summaries = AsyncMock(return_value=[])
+    paged_event = dm_event(user_id=owner)
+    await admin_command(bot, "servers").callback(paged_event, "all")
+    view = paged_event.followup.send.await_args.kwargs["view"]
+    assert isinstance(view, ui.ListView) and len(view.pages) == 2
+    await bot.close()
+
+
+async def test_admin_transfer_validation_confirmation_and_execution():
+    owner = 111111111111111111
+    src_id = 300000000000000001
+    dst_id = 300000000000000002
+    dst_guild = SimpleNamespace(id=dst_id, name="New Home", member_count=5)
+    bot = UglyTags("postgresql://localhost/test", owner_ids=[owner])
+    bot._connection._guilds = {dst_id: dst_guild}
+    bot.db = SimpleNamespace(
+        close=AsyncMock(),
+        guild_data_summary=AsyncMock(
+            return_value={
+                "tags": 10,
+                "groups": 1,
+                "aliases": 2,
+                "file_count": 3,
+                "storage": 4500,
+                "variable_count": 4,
+            }
+        ),
+        guild_name=AsyncMock(return_value="Old Home"),
+        transfer_conflicts=AsyncMock(return_value=["dupe"]),
+        transfer_guild=AsyncMock(return_value={"moved": 10, "skipped": 0, "overwritten": 1}),
+    )
+
+    bad = dm_event(user_id=owner)
+    await admin_command(bot, "transfer").callback(bad, "not-an-id", str(dst_id), "skip")
+    assert bad.response.send_message.await_args.args[0] == ui.t("admin.invalid_server_id")
+
+    same = dm_event(user_id=owner)
+    await admin_command(bot, "transfer").callback(same, str(dst_id), str(dst_id), "skip")
+    assert same.response.send_message.await_args.args[0] == ui.t("admin.transfer_same")
+
+    missing_dst = dm_event(user_id=owner)
+    await admin_command(bot, "transfer").callback(
+        missing_dst, str(src_id), "300000000000000099", "skip"
+    )
+    assert "not in destination server" in missing_dst.followup.send.await_args.args[0]
+
+    # Overwrite with conflicts warns and uses danger confirm button.
+    event = dm_event(user_id=owner)
+    await admin_command(bot, "transfer").callback(event, str(src_id), str(dst_id), "overwrite")
+    sent_embed = event.followup.send.await_args.kwargs["embed"]
+    view = event.followup.send.await_args.kwargs["view"]
+    assert isinstance(view, ui.TransferConfirm)
+    assert view.confirm.style == discord.ButtonStyle.danger
+    assert "Old Home" in sent_embed.description and "New Home" in sent_embed.description
+    assert ui.t("admin.transfer_warning") in sent_embed.description
+
+    click = dm_event(user_id=owner)
+    await view.confirm.callback(click)
+    bot.db.transfer_guild.assert_awaited_once_with(src_id, dst_id, overwrite=True)
+    done_embed = click.edit_original_response.await_args.kwargs["embed"]
+    assert done_embed.title == ui.t("admin.transfer_done_title")
+    assert "Moved 10 tags" in done_embed.description
+    assert "Overwrote 1" in done_embed.description
+
+    # Cancel leaves DB untouched.
+    bot.db.transfer_guild.reset_mock()
+    cancel_event = dm_event(user_id=owner)
+    await admin_command(bot, "transfer").callback(cancel_event, str(src_id), str(dst_id), "skip")
+    cancel_view = cancel_event.followup.send.await_args.kwargs["view"]
+    cancel_click = dm_event(user_id=owner)
+    await cancel_view.cancel.callback(cancel_click)
+    bot.db.transfer_guild.assert_not_awaited()
+    assert ui.t("admin.transfer_cancelled") in (
+        cancel_click.response.edit_message.await_args.kwargs["embed"].description
+    )
+    await bot.close()
+
+
+async def test_admin_export_sends_single_multipart_and_oversized():
+    owner = 111111111111111111
+    gid = 400000000000000001
+    bot = UglyTags("postgresql://localhost/test", owner_ids=[owner])
+    bot._connection._guilds = {}
+    t1 = tag(
+        id=111111111111111111,
+        guild_id=gid,
+        name="one",
+        content="{attach:a.bin}",
+        owner_id=owner,
+        reference_owner_id=None,
+        last_used_at=None,
+    )
+    t2 = tag(
+        id=222222222222222222,
+        guild_id=gid,
+        name="two",
+        content="{attach:b.bin}",
+        owner_id=owner,
+        reference_owner_id=None,
+        last_used_at=None,
+    )
+    t3 = tag(
+        id=333333333333333333,
+        guild_id=gid,
+        name="huge",
+        content="{attach:huge.bin}",
+        owner_id=owner,
+        reference_owner_id=None,
+        last_used_at=None,
+    )
+    bot.db = SimpleNamespace(
+        close=AsyncMock(),
+        guild_name=AsyncMock(return_value="Archived Guild"),
+        guild_export_data=AsyncMock(
+            return_value={"tags": [], "files": {}, "groups": {}, "variables": {}}
+        ),
+    )
+
+    empty = dm_event(user_id=owner)
+    await admin_command(bot, "export").callback(empty, str(gid))
+    assert "No saved tag data" in empty.followup.send.await_args.args[0]
+
+    # Single ZIP export.
+    bot.db.guild_export_data = AsyncMock(
+        return_value={
+            "tags": [t1],
+            "files": {t1["id"]: {"a.bin": b"small"}},
+            "groups": {},
+            "variables": {},
+        }
+    )
+    single = dm_event(user_id=owner, filesize_limit=10_000_000)
+    await admin_command(bot, "export").callback(single, str(gid))
+    single.followup.send.assert_awaited_once()
+    assert single.followup.send.await_args.kwargs["file"].filename.endswith(".zip")
+    assert "Archived Guild" in single.followup.send.await_args.args[0]
+
+    # Multi-part ZIP export + oversized file notice.
+    rng = random.Random(1)
+    blob_a = rng.randbytes(4000)
+    blob_b = rng.randbytes(4000)
+    huge = rng.randbytes(9000)
+    bot.db.guild_export_data = AsyncMock(
+        return_value={
+            "tags": [t1, t2, t3],
+            "files": {
+                t1["id"]: {"a.bin": blob_a},
+                t2["id"]: {"b.bin": blob_b},
+                t3["id"]: {"huge.bin": huge},
+            },
+            "groups": {},
+            "variables": {},
+        }
+    )
+    multi = dm_event(user_id=owner, filesize_limit=6000)
+    await admin_command(bot, "export").callback(multi, str(gid))
+    assert multi.followup.send.await_count >= 2
+    first_text = multi.followup.send.await_args_list[0].args[0]
+    assert "ZIP files" in first_text and "huge.bin" in first_text
+    await bot.close()
+
+
+async def test_admin_leave_confirmation_and_execution():
+    owner = 111111111111111111
+    gid = 500000000000000001
+    guild = SimpleNamespace(id=gid, name="Leave Me", member_count=15, leave=AsyncMock())
+    bot = UglyTags("postgresql://localhost/test", owner_ids=[owner])
+    bot._connection._guilds = {gid: guild}
+    bot.db = SimpleNamespace(
+        close=AsyncMock(),
+        guild_data_summary=AsyncMock(
+            return_value={
+                "tags": 7,
+                "groups": 0,
+                "aliases": 0,
+                "file_count": 2,
+                "storage": 1200,
+                "variable_count": 0,
+            }
+        ),
+        on_guild_left=AsyncMock(),
+    )
+
+    missing = dm_event(user_id=owner)
+    await admin_command(bot, "leave").callback(missing, "500000000000000099")
+    assert "not in server" in missing.response.send_message.await_args.args[0]
+
+    event = dm_event(user_id=owner)
+    await admin_command(bot, "leave").callback(event, str(gid))
+    view = event.followup.send.await_args.kwargs["view"]
+    assert isinstance(view, ui.LeaveConfirm)
+    assert "Leave Me" in event.followup.send.await_args.kwargs["embed"].description
+
+    click = dm_event(user_id=owner)
+    await view.confirm.callback(click)
+    bot.db.on_guild_left.assert_awaited_once_with(gid, "Leave Me")
+    guild.leave.assert_awaited_once()
+    done_embed = click.edit_original_response.await_args.kwargs["embed"]
+    assert done_embed.title == ui.t("admin.leave_done_title")
+    assert "7 tags" in done_embed.description
+    await bot.close()
+
+
+async def test_admin_autocomplete_lists_active_and_left_servers_for_owner():
+    owner = 111111111111111111
+    active = SimpleNamespace(id=600000000000000001, name="Alpha Guild", member_count=10)
+    bot = UglyTags("postgresql://localhost/test", owner_ids=[owner])
+    bot._connection._guilds = {active.id: active}
+    bot.db = SimpleNamespace(
+        close=AsyncMock(),
+        guild_summaries=AsyncMock(
+            return_value=[
+                {
+                    "guild_id": active.id,
+                    "name": "Alpha Guild",
+                    "tags": 3,
+                    "file_count": 0,
+                    "storage": 100,
+                },
+                {
+                    "guild_id": 600000000000000002,
+                    "name": "Beta Left",
+                    "tags": 8,
+                    "file_count": 1,
+                    "storage": 500,
+                },
+            ]
+        ),
+    )
+    leave_ac = admin_command(bot, "leave")._params["server"].autocomplete
+    export_ac = admin_command(bot, "export")._params["server"].autocomplete
+
+    active_choices = await leave_ac(dm_event(user_id=owner), "alpha")
+    assert [(c.value, "Alpha Guild" in c.name) for c in active_choices] == [(str(active.id), True)]
+    assert await leave_ac(dm_event(user_id=owner), "beta") == []
+
+    data_choices = await export_ac(dm_event(user_id=owner), "beta")
+    assert len(data_choices) == 1
+    assert data_choices[0].value == "600000000000000002"
+    assert "[left]" in data_choices[0].name and "8 tags" in data_choices[0].name
+    await bot.close()
